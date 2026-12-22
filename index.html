@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Throws Coach</title>
+<style>
+:root{--bg:#000;--card:#101412;--ink:#f1f5f2;--soft:#a3b1a8;--line:#233029;--go:#39e075;--ok:#39e075;--fix:#ffb454;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:44rem;padding:2rem 1.1rem 4rem;background:var(--bg);color:var(--ink);font:1rem/1.65 system-ui,-apple-system,sans-serif}
+h1{margin:0 0 .75rem;font-size:clamp(2.2rem,9vw,3.4rem);line-height:1.05;letter-spacing:-.03em;font-weight:800}
+h1::after{content:"";display:block;width:3.5rem;height:5px;margin-top:.7rem;background:var(--go);border-radius:3px}
+p{color:var(--soft)}p b{color:var(--ink)}
+h2{margin:2.5rem 0 .75rem;font-size:1.3rem}h3{margin:0 0 .5rem;font-size:1.1rem;color:var(--ok)}.fix h3{color:var(--fix)}
+.panel,article{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:1.25rem;margin:1rem 0}
+article{border-left:4px solid var(--ok)}article.fix{border-left-color:var(--fix)}
+video,canvas,img{display:block;width:100%;margin:1rem 0;border-radius:14px}video:not([src]){display:none}
+input[type=range]{width:100%;accent-color:var(--go)}
+#file{width:100%;padding:1.5rem 1rem;margin-top:.5rem;border:2px dashed var(--line);border-radius:14px;color:var(--soft)}
+#file:hover{border-color:var(--go)}
+button,select,::file-selector-button{font:inherit;font-weight:600;padding:.6rem 1rem;margin:.25rem .35rem .25rem 0;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:999px;cursor:pointer}
+::file-selector-button{background:var(--go);color:#000;border:0}
+button:hover{border-color:var(--go)}:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+#status{color:var(--go);font-weight:600}
+summary{cursor:pointer;font-weight:600}
+li{margin:.25rem 0}li::marker{color:var(--go)}
+</style>
+</head>
+<body>
+<h1>Throws Coach</h1>
+<p>This AI coaching platform will coach you on all throwing events. It will show you what you’re doing wrong, what you’re doing good, how to fix certain things in your throw and what you can improve on.</p>
+<p><b>Ready now: spin shot put and javelin. Other events are coming soon.</b> For javelin, only throw with a coach nearby and a clear field. Prop your phone so it stays still, get your whole body in the picture, and record one throw at normal speed. Your video stays on your computer.</p>
+<section class="panel">
+<label>Event <select id="event"><option value="shot">Spin shot put</option><option value="jav">Javelin</option></select></label>
+<label>Throwing hand <select id="hand"><option value="r">Right</option><option value="l">Left</option></select></label>
+<p><input type="file" id="file" accept="video/*"></p>
+<p id="status" role="status">Loading body tracking…</p>
+</section>
+<video id="vid" playsinline muted controls></video>
+<details class="panel"><summary>Pick a moment yourself</summary>
+<input type="range" id="seek" min="0" max="1000" value="0" aria-label="Scrub through video">
+<button id="back">Back one step</button> <button id="next">Forward one step</button>
+<p>If more than one person is in the video, tap the thrower when asked. Upload one throw and feedback appears below. If a picture shows the wrong moment, pause on the right one and use these buttons.</p>
+<button id="power">Check the ready-to-throw spot</button> <button id="release">Check the let-go</button>
+</details>
+<canvas id="cv" hidden></canvas>
+<div id="out"></div>
+<script type="module">
+const $=id=>document.getElementById(id), vid=$('vid'), say=t=>$('status').textContent=t;
+let pose, Draw, Pose;
+try{
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const m=await import(base+'/vision_bundle.mjs');
+  Draw=m.DrawingUtils; Pose=m.PoseLandmarker;
+  const files=await m.FilesetResolver.forVisionTasks(base+'/wasm');
+  pose=await Pose.createFromOptions(files,{runningMode:'IMAGE',numPoses:4,baseOptions:{delegate:'GPU',modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'}});
+  say('Ready. Choose a video.');
+}catch(e){say('Body tracking did not load. Reason: '+(e&&e.message||e&&e.type||e));}
+
+$('file').onchange=e=>{const f=e.target.files[0]; if(f){vid.src=URL.createObjectURL(f); $('out').innerHTML=''; $('cv').hidden=true; analyze();}};
+$('seek').oninput=e=>{if(vid.duration) vid.currentTime=e.target.value/1000*vid.duration;};
+vid.ontimeupdate=()=>{if(vid.duration) $('seek').value=vid.currentTime/vid.duration*1000;};
+const step=d=>{vid.pause(); vid.currentTime+=d/30;};
+$('back').onclick=()=>step(-1); $('next').onclick=()=>step(1);
+
+function angle(a,b,c){
+  const u=[a.x-b.x,a.y-b.y,a.z-b.z], v=[c.x-b.x,c.y-b.y,c.z-b.z];
+  const dot=u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+  return Math.acos(dot/Math.hypot(...u)/Math.hypot(...v))*180/Math.PI;
+}
+// twist between hip line and shoulder line, seen from above
+function twist(p){
+  const dir=(a,b)=>Math.atan2(p[b].z-p[a].z,p[b].x-p[a].x);
+  const d=Math.abs(dir(11,12)-dir(23,24))*180/Math.PI;
+  return d>180?360-d:d;
+}
+const more={
+  'Pull':['A long back arm gives you more room to pull the javelin forward.',['Light ball throws with a long back arm: 3 sets of 6','Band pulls from the back-arm position: 3 sets of 8'],'Remember: reach back and stay relaxed.','your throwing arm, in the delivery position','Medicine ball overhead throws: 3 sets of 6'],
+  'Hips':['Hips turning ahead of your shoulders stores energy you can whip through.',['Standing throws with a light ball, hips first: 3 sets of 6','Medicine ball rotational throws: 3 sets of 6'],'Remember: hips go, shoulders wait.','your hips and shoulders, in the delivery position','Standing twists, hips first: 3 sets of 8'],
+  'Block':['A strong front leg stops your body so the speed goes into the javelin.',['Step and stop on your front leg, then throw a ball: 3 sets of 5','Front-leg strong-and-still holds: 3 sets of 5'],'Remember: plant and push.','your front knee, at the let-go','Split squat holds: 3 sets of 20 seconds each leg'],
+  'Launch':['The angle you launch at changes how far the javelin flies.',['Light ball throws over a high marker: 3 sets of 6','Throws toward a target with a coach watching: 2 sets of 5'],'Remember: launch up and out, not flat.','your throwing arm’s direction, at the let-go','Medicine ball overhead throws: 3 sets of 6'],
+  'Reach':['A long arm at the let-go gives the javelin more push.',['Ball throws finishing with a long arm: 3 sets of 6','Band pull-throughs: 3 sets of 8'],'Remember: finish long.','your throwing elbow, at the let-go','Push-ups: 3 sets of 8'],
+  'Free':['Pulling your free arm in helps your chest turn through the throw.',['Free-arm pull-in drill without a javelin: 3 sets of 8','Ball throws with the free arm held tight: 3 sets of 6'],'Remember: pull the free arm in.','your free arm, at the let-go','Band pulls with the free arm: 3 sets of 10'],
+  'Posture':['Staying fairly tall through your chest lets your legs lift the shot.',['Power position in front of a mirror: 3 sets of 5','Standing throws with eyes on a high spot behind you: 2 sets of 6'],'Remember: bend your knees, not your back.'],
+  'Release':['The path of your arm helps decide whether the shot goes too flat or too high.',['Standing throws over a high marker: 2 sets of 6','Medicine ball punches up and out: 3 sets of 6'],'Remember: punch up and out.'],
+  'Other':['Pulling your free arm in stops your chest from spinning past the throw.',['Free-arm sweep and stop without a shot: 3 sets of 8','Standing throws, holding the free arm tight at the finish: 2 sets of 6'],'Remember: sweep, then stop it by your side.'],
+  'Foot':['A good base keeps you balanced and gives your legs room to push.',['Step into the ready spot and freeze: 3 sets of 5','Standing throws from taped foot marks: 2 sets of 6'],'Remember: wide enough to be strong, not so wide you get stuck.'],
+  'Shot':['Keeping the shot on your neck lets your legs and hips work before your arm does.',['Half turns holding the shot on your neck: 3 sets of 5','Standing throws, pausing to check the neck spot: 2 sets of 6'],'Remember: the shot stays tucked until you punch.'],
+  'Arm':['Finishing with a long arm lets you push the shot for longer.',['Light shot or medicine ball punches: 3 sets of 8','Standing throws with a full reach: 2 sets of 6'],'Remember: punch all the way through.'],
+  'Rear':['A bent back leg works like a spring that pushes the shot up and out.',
+    ['South African drill (start facing the throw, sweep your free leg, turn into the ready spot): 3 sets of 4','Power position holds, 2 seconds then throw: 3 sets of 5','Back-foot turns without a shot: 3 sets of 10'],
+    'Remember: stay low, back heel up.'],
+  'Hip-shoulder':['Turning your hips first winds up your body like a rubber band.',
+    ['Medicine ball rotational throws: 3 sets of 6 each side','Standing throws with a long left arm (right if left-handed): 2 sets of 6','Slow full turns with a broomstick across your shoulders: 3 sets of 5'],
+    'Remember: hips go, shoulders wait.'],
+  'Front':['A strong front leg stops your body so your speed goes into the shot.',
+    ['Standing throws, push the shot while your front leg stays strong: 3 sets of 6','Step and stop on your front leg with a light medicine ball: 3 sets of 5','Front-leg strong-and-still holds without a shot: 3 sets of 5'],
+    'Remember: plant and push.']};
+function card(title,good,wrong,fix,how,drills){
+  const key=title.split(' ')[0];
+  const [why,base,cue,wh,ex]=more[key];
+  const extra={'Rear':'Half squat jumps: 3 sets of 5','Hip-shoulder':'Standing twists, hips first: 3 sets of 8','Front':'Split squat holds: 3 sets of 20 seconds each leg','Foot':'Half turns landing on taped marks: 3 sets of 4','Shot':'Slow full spins holding the shot on your neck: 3 sets of 3','Arm':'Push-ups: 3 sets of 8','Posture':'Plank holds: 3 sets of 20 seconds','Release':'Seated medicine ball chest passes upward: 3 sets of 8','Other':'Band pulls with the free arm: 3 sets of 10'};
+  const where={'Rear':'your back knee, in the ready spot','Hip-shoulder':'your hips and shoulders, in the ready spot','Front':'your front knee, at the let-go','Foot':'your feet, in the ready spot','Shot':'your throwing hand and neck, in the ready spot','Arm':'your throwing elbow, at the let-go','Posture':'your back and chest, in the ready spot','Release':'your throwing arm’s direction, at the let-go','Other':'your free arm, at the let-go'};
+  const list=[...base,extra[key]||ex].filter(Boolean);
+  wrong='Look at '+(where[key]||wh)+'. '+wrong;
+  drills='<ul>'+list.map(d=>'<li>'+d+'</li>').join('')+'</ul>';
+  how=how+' '+cue+'<p><b>Why it matters:</b> '+why+'</p>';
+  $('out').insertAdjacentHTML('beforeend',`<article class="${good?'':'fix'}"><h3>${title}: ${good?'good':'needs work'}</h3>`+
+  (good?`<p>${why}</p><p>Keep it consistent with these drills:</p>${drills}`:
+  `<p><b>What’s happening:</b> ${wrong}</p><p><b>What to change:</b> ${fix}</p><p><b>How to do it:</b> ${how}</p><b>Drills:</b> ${drills}`)+'</article>');
+}
+let busy=false, person=null, track=[];
+const center=l=>({x:(l[23].x+l[24].x)/2,y:(l[23].y+l[24].y)/2});
+function pick(r,ref,max=0.3){
+  if(!r.landmarks.length) return -1;
+  if(!ref) return 0;
+  let best=-1,bd=max;
+  r.landmarks.forEach((l,i)=>{const c=center(l), d=Math.hypot(c.x-ref.x,c.y-ref.y); if(d<=bd){bd=d;best=i;}});
+  return best;
+}
+const once=ev=>new Promise(r=>vid.addEventListener(ev,r,{once:true}));
+async function analyze(){
+  if(!pose) return say('Body tracking is not ready. Wait a moment, then choose the video again.');
+  if(busy) return; busy=true; $('file').disabled=true;
+  try{
+    if(vid.readyState<2) await once('loadeddata');
+    if(!(vid.duration<=20)){say('Trim the video to one throw, under 20 seconds, and upload it again.'); return;}
+    const c=document.createElement('canvas'), g=c.getContext('2d'), frames=[];
+    c.width=Math.min(640,vid.videoWidth); c.height=Math.round(vid.videoHeight*c.width/vid.videoWidth);
+    const cv=$('cv'); let ref=null; track=[];
+    for(const f of [0.001,vid.duration*0.2,vid.duration*0.5]){
+      const done=once('seeked'); vid.currentTime=Math.min(f,vid.duration-0.01); await done;
+      g.drawImage(vid,0,0,c.width,c.height);
+      const r0=pose.detect(c);
+      if(!r0.landmarks.length) continue;
+      if(r0.landmarks.length===1){ref=center(r0.landmarks[0]); break;}
+      cv.width=vid.videoWidth; cv.height=vid.videoHeight;
+      const cg=cv.getContext('2d'); cg.drawImage(vid,0,0);
+      const boxes=r0.landmarks.map((l,i)=>{
+        const xs=l.map(q=>q.x), ys=l.map(q=>q.y), b={x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
+        cg.strokeStyle='#39e075'; cg.lineWidth=Math.max(3,cv.width/200);
+        cg.strokeRect(b.x0*cv.width,b.y0*cv.height,(b.x1-b.x0)*cv.width,(b.y1-b.y0)*cv.height);
+        cg.fillStyle='#39e075'; cg.font='bold '+Math.round(cv.width/20)+'px system-ui';
+        cg.fillText(String(i+1),b.x0*cv.width+6,b.y0*cv.height+cv.width/20);
+        return b;
+      });
+      cv.hidden=false; say('I see '+boxes.length+' people. Tap the person who is throwing.');
+      ref=await new Promise(res=>{cv.onclick=e=>{
+        const q=cv.getBoundingClientRect(), x=(e.clientX-q.left)/q.width, y=(e.clientY-q.top)/q.height;
+        let k=-1,area=9;
+        boxes.forEach((b,i)=>{const a=(b.x1-b.x0)*(b.y1-b.y0); if(x>=b.x0&&x<=b.x1&&y>=b.y0&&y<=b.y1&&a<area){area=a;k=i;}});
+        if(k<0){let bd=9; r0.landmarks.forEach((l,i)=>{const m=center(l),d=Math.hypot(m.x-x,m.y-y); if(d<bd){bd=d;k=i;}});}
+        res(center(r0.landmarks[k]));
+      };});
+      cv.onclick=null; cv.hidden=true; break;
+    }
+    if(!ref) return say('I could not find a person. Use a clip where your whole body is in view.');
+    person=ref;
+    for(let t=0.001;t<vid.duration;t+=1/15){
+      const done=once('seeked'); vid.currentTime=t; await done;
+      g.drawImage(vid,0,0,c.width,c.height);
+      const r=pose.detect(c), k=pick(r,ref);
+      if(k>=0){ref=center(r.landmarks[k]); frames.push({t,p:r.landmarks[k],w:r.worldLandmarks[k],c:ref});}
+      say('Analyzing your throw: '+Math.round(t/vid.duration*100)+'%');
+    }
+    track=frames;
+    const wr=$('hand').value==='r'?16:15;
+    // wrist speed per frame, smoothed over neighbors so one bad frame cannot win
+    const sp=frames.map((b,i)=>{
+      const a=frames[i-1];
+      if(!a||b.t-a.t>0.1||a.p[wr].visibility<0.5||b.p[wr].visibility<0.5) return 0;
+      return Math.hypot((b.p[wr].x-a.p[wr].x)*c.width,(b.p[wr].y-a.p[wr].y)*c.height);
+    });
+    const sm=sp.map((v,i)=>((sp[i-1]||0)+v+(sp[i+1]||0))/3);
+    const top=sm.reduce((m,v,i)=>v>sm[m]?i:m,0);
+    const rel=sm[top]>0?frames[top]:null;
+    const before=rel?frames.filter(f=>f.t>=rel.t-($('event').value==='jav'?0.5:0.6)&&f.t<=rel.t-0.1):[];
+    if(!before.length) return say('I could not find the throw. Use a normal-speed clip with your whole body in view.');
+    const tw=before.map((f,i)=>{const n=[before[i-1],f,before[i+1]].filter(Boolean); return n.reduce((x,y)=>x+twist(y.w),0)/n.length;});
+    const pow=before[tw.indexOf(Math.max(...tw))];
+    const win=f=>{const k=frames.indexOf(f); return frames.slice(Math.max(0,k-1),k+2).map(x=>x.w);};
+    $('out').innerHTML='';
+    const notes=[];
+    for(const [kind,f,name] of [['power',pow,$('event').value==='jav'?'Delivery position':'Ready to throw (power position)'],['release',rel,'Letting go (release)']]){
+      const done=once('seeked'); vid.currentTime=f.t; await done;
+      $('out').insertAdjacentHTML('beforeend',`<h2>${name} (${f.t.toFixed(2)} s)</h2>`);
+      check(kind,true,win(f));
+      const shot=new Image(); shot.src=$('cv').toDataURL('image/jpeg'); shot.style.width='100%';
+      shot.alt=name+' frame with body tracking'; $('out').append(shot);
+      notes.push($('status').textContent);
+    }
+    $('cv').hidden=true;
+    const fixes=[...document.querySelectorAll('article.fix h3')].map(h=>'<li>'+h.textContent.replace(': needs work','')+'</li>');
+    $('out').insertAdjacentHTML('afterbegin',fixes.length?'<h2>Where to improve</h2><p>Work on one or two at a time.</p><ul>'+fixes.join('')+'</ul>':'<p>The checks that ran found nothing to fix.</p>');
+    const bad=notes.filter(n=>n.startsWith('I can'));
+    say(bad.length?'Done, but some joints were hidden, so a check was skipped.':'Done. I picked these two moments automatically, so check that the pictures look right.');
+    vid.currentTime=0; vid.play().catch(()=>{});
+  }catch(e){say('Analysis failed. Reason: '+(e.message||e));}
+  finally{busy=false; $('file').disabled=false;}
+}
+function jav(kind,p,r,right){
+  const seen=ids=>ids.every(i=>r.landmarks[0][i].visibility>=0.5), L=r.landmarks[0];
+  const arm=right?[12,14,16]:[11,13,15], front=right?[23,25,27]:[24,26,28];
+  const ang=ids=>Math.round(angle(...ids.map(i=>p[i])));
+  const gap=(a,b)=>Math.hypot(p[a].x-p[b].x,p[a].y-p[b].y,p[a].z-p[b].z);
+  if(kind==='power'){
+    if(seen(arm)){const a=ang(arm); card(`Pull arm length (${a}°)`,a>=150,'Your throwing arm is bent while it is behind you.','Keep the arm long and relaxed behind you.','Reach back after the last steps, with the javelin at your ear or above.','');}
+    if(seen([11,12,23,24])){const t=Math.round(twist(p)); card(`Hips turn (about ${t}°)`,t>=20,'Your hips and shoulders are turning together.','Let your hips turn first.','Drive your front hip forward while your chest stays back a moment.','');}
+  }else{
+    if(seen(front)){const k=ang(front); card(`Block leg (${k}°)`,k>=160,'Your front leg is soft when you let go, so you lose power.','Make your front leg strong and straight.','Plant your front foot and push against the ground as you throw.','');}
+    if(seen(arm)){const a=p[arm[0]], b=p[arm[2]], rise=Math.round(Math.atan2(a.y-b.y,Math.hypot(b.x-a.x,b.z-a.z))*180/Math.PI), e=ang(arm);
+      card(`Launch angle (${rise}°)`,rise>=30&&rise<=65,rise<30?'Your arm is pushing out too flat in this picture.':'Your arm is pushing too steeply upward in this picture.',rise<30?'Aim your launch higher.':'Aim your launch more out toward the field.','Keep your chin up and punch through the javelin’s line.','');
+      card(`Reach (${e}°)`,e>=150,'Your throwing arm is still bent in this picture.','Reach all the way out as you let go.','Push with your legs first, then finish with a long arm.','');}
+    const fs=right?11:12, fw=right?15:16;
+    if(seen([fs,fw,11,12])){const d=gap(fs,fw)/gap(11,12); card('Free arm (pull it in)',d<=1.3,'Your free arm is flying away from your body.','Pull it in and stop it near your side.','Sweep it open, then tuck the elbow in as you throw.','');}
+  }
+}
+function check(kind,auto,win){
+  if(!pose||!vid.videoWidth) return say('Wait for tracking to load and choose a video first.');
+  vid.pause();
+  const cv=$('cv'), g=cv.getContext('2d');
+  cv.width=vid.videoWidth; cv.height=vid.videoHeight; g.drawImage(vid,0,0); cv.hidden=false;
+  let r=pose.detect(cv);
+  const near=track.length?track.reduce((a,b)=>Math.abs(b.t-vid.currentTime)<Math.abs(a.t-vid.currentTime)?b:a):null;
+  const k=pick(r,near?near.c:person,0.35);
+  r=k<0?{landmarks:[],worldLandmarks:[]}:{landmarks:[r.landmarks[k]],worldLandmarks:[r.worldLandmarks[k]]};
+  let p=r.worldLandmarks[0];
+  if(p&&win&&win.length>1) p=p.map((_,i)=>({x:win.reduce((s,w)=>s+w[i].x,0)/win.length,y:win.reduce((s,w)=>s+w[i].y,0)/win.length,z:win.reduce((s,w)=>s+w[i].z,0)/win.length}));
+  if(!auto) $('out').innerHTML='';
+  if(!p) return say('No body found. Try another frame or a clearer video.');
+  const d=new Draw(g);
+  d.drawConnectors(r.landmarks[0],Pose.POSE_CONNECTIONS); d.drawLandmarks(r.landmarks[0],{radius:3});
+  const right=$('hand').value==='r';
+  const rear=right?[24,26,28]:[23,25,27], front=right?[23,25,27]:[24,26,28];
+  const need=$('event').value==='jav'?[11,12]:kind==='power'?[...rear,11,12,23,24]:front;
+  if(need.some(i=>r.landmarks[0][i].visibility<0.5)) return say('I can’t see the needed joints clearly. Try another frame or camera angle.');
+  say('Check that the lines match your body before trusting the result.');
+  if($('event').value==='jav'){jav(kind,p,r,right); return;}
+  if(kind==='power'){
+    const k=Math.round(angle(...rear.map(i=>p[i])));
+    card(`Rear knee bend (${k}°)`,k>=90&&k<=140,
+      k>140?'Your back leg is almost straight, so it can’t push much.':'Your back leg is bent so much that it’s hard to push up fast.',
+      k>140?'Bend your back knee more, like a small squat.':'Stand a little taller.',
+      'Land on the front part of your back foot, keep your weight over that leg and keep the foot turning.',
+      'standing throws with a 2-second hold; half turns, freezing in the power position.');
+    const t=Math.round(twist(p));
+    card(`Hip-shoulder twist (about ${t}°)`,t>=25,
+      'Your hips and shoulders are turning at the same time.','Turn your hips first and let your shoulders follow.',
+      'Keep your left arm (right arm if left-handed) stretched out behind you while your back leg turns.',
+      'medicine ball rotational throws; step-in throws, pausing to feel the stretch.');
+    say('Separation is a rough estimate. Also confirm your shoulders are behind your hips, not ahead.');
+    const gap=(a,b)=>Math.hypot(p[a].x-p[b].x,p[a].y-p[b].y,p[a].z-p[b].z), seen=ids=>ids.every(i=>r.landmarks[0][i].visibility>=0.5), wide=gap(11,12);
+    if(seen([27,28])){const n=gap(27,28)/wide;
+      card('Foot spacing',n>=1.2&&n<=2.3,n<1.2?'Your feet are close together, so it’s easy to lose balance.':'Your feet are very far apart, so it’s hard to turn and push.',n<1.2?'Set your feet wider.':'Bring your feet a bit closer.','Aim for a bit wider than your shoulders.','');}
+    if(seen([11,12,23,24])){const up=(p[23].y+p[24].y-p[11].y-p[12].y)/2, over=Math.hypot(p[11].x+p[12].x-p[23].x-p[24].x,p[11].z+p[12].z-p[23].z-p[24].z)/2, lean=Math.atan2(over,up)*180/Math.PI;
+      card(`Posture (leaning ${Math.round(lean)}°)`,lean<=45,'You are bent over a lot, so your chest has a long way to come up.','Keep your chest a bit more upright.','Sit into your legs like a small squat instead of folding at the waist.','');}
+    const w=right?16:15;
+    if(seen([w])){const sh=right?12:11;
+      card('Shot position',gap(w,sh)/wide<=0.8,'Your throwing hand is drifting away from your neck.','Keep the shot touching your neck.','Hold your elbow out and press the shot gently into your neck.','');}
+  }else{
+    const arm=right?[12,14,16]:[11,13,15];
+    const fs=right?11:12, fw=right?15:16;
+    if([fs,fw].every(i=>r.landmarks[0][i].visibility>=0.5)){
+      const d=Math.hypot(p[fs].x-p[fw].x,p[fs].y-p[fw].y,p[fs].z-p[fw].z)/Math.hypot(p[11].x-p[12].x,p[11].y-p[12].y,p[11].z-p[12].z);
+      card('Other arm (free arm)',d<=1.3,'Your free arm is flying away from your body.','Pull it in and stop it near your side.','Sweep it open, then tuck the elbow in tight as you punch.','');}
+    if(arm.every(i=>r.landmarks[0][i].visibility>=0.5)){
+      const a=p[arm[0]], b=p[arm[2]], rise=Math.round(Math.atan2(a.y-b.y,Math.hypot(b.x-a.x,b.z-a.z))*180/Math.PI);
+      card(`Release arm angle (${rise}°)`,rise>=25&&rise<=60,rise<25?'Your arm is pushing out too flat in this picture.':'Your arm is pushing almost straight up in this picture.',rise<25?'Aim your punch higher.':'Aim your punch more out toward the field.','Keep your chin up and push through the shot.','');
+      card('Arm finish',angle(...arm.map(i=>p[i]))>=150,'Your throwing arm is still bent in this picture.','Reach all the way out as you let go.','Push with your legs first, then punch your arm long.','');}
+    const k=Math.round(angle(...front.map(i=>p[i])));
+    card(`Front leg brace (${k}°)`,k>=160,
+      'Your front leg is soft when you let go, so you lose power.','Make your front leg strong and straight.',
+      'Put your front foot down fast and push against the ground as you throw.',
+      'standing throws focused on the block; step-and-block drills with a light medicine ball.');
+  }
+}
+$('power').onclick=()=>check('power'); $('release').onclick=()=>check('release');
+</script>
+</body>
+</html>
